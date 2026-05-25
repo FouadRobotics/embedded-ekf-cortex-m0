@@ -36,6 +36,75 @@ The code lives in [`embedded_ekf_full/`](./embedded_ekf_full) in this repo. Tota
 
 ---
 
+## The journey — built in pieces, not all at once
+
+The EKF in this post isn't the first thing I built. It's the last thing — the culmination of four sketches, each one focused on a single piece of the puzzle. Each sketch's *failures* motivated the next one. If you want to follow this from scratch, this is the order I'd recommend (and each step has its own public repo you can flash in 10 minutes):
+
+### Step 1 — IMU + Madgwick, no fusion yet
+
+**Repo:** [`imu-madgwick-plot`](https://github.com/FouadRobotics/imu-madgwick-plot)
+
+Bring up the LSM6DSOX on the RP2040. Read raw accel and gyro. Run the Madgwick filter (IMU-only at this stage — gyro + accel, no mag). Watch the Serial Plotter and convince yourself the axis remap is right and the orientation tracking holds up.
+
+**What this teaches:**
+- The dual-core architecture: Core 1 owns the IMU bus and the DRDY ISR; Core 0 does everything else.
+- The IMU's body frame is *not* the same as the vehicle frame. The six lines at the bottom of `imu_decode()` are the remap. Get this wrong and everything downstream is wrong.
+- Madgwick uses the **gravity vector to bound pitch/roll drift** — but yaw still walks unboundedly because no sensor observes absolute heading yet.
+
+**What it sets up:** the next step has to add an absolute heading reference. Enter the magnetometer.
+
+### Step 2 — Magnetometer calibration
+
+**Repo:** [`mag-calibrate`](https://github.com/FouadRobotics/mag-calibrate)
+
+Add a QMC5883P over the same I²C bus. Rotate the robot through three full circles. The sketch captures hard-iron offsets and soft-iron scales for X and Y and prints them as `static constexpr float` lines you paste straight into the next EKF's `config.h`.
+
+This step was supposed to be a five-minute job and ate three days because of a documentation bug nobody warns you about: **the QMC5883P shares the QMC5883L register map but uses different bit assignments inside CTRL1 and CTRL2.** The `0x1D` value every blog post recommends puts the QMC5883P in an invalid state where DRDY never fires. The MODE bit lives in CTRL2 bit 0, not CTRL1. After the soft reset you have to *re-write* CTRL2 = 0x01 or the chip stays in standby forever.
+
+**What this teaches:**
+- Datasheets lie. Variants of "the same chip" can have completely incompatible config bits.
+- Diagnostic register dumps before calibration are mandatory — they catch standby-mode bugs in five seconds instead of after a 60-second rotation.
+- The output of this sketch is data, not code. Four float constants flow into the next two repos.
+
+### Step 3 — First EKF: unicycle, gyro direct, mag as a separate update
+
+**Repo:** [`embedded-ekf-with-mag`](https://github.com/FouadRobotics/embedded-ekf-with-mag)
+
+The first real EKF. State vector `[px, py, θ, v, b_gz]` — including an explicit **gyro bias state**. The motion model is unicycle: yaw rate from the gyro feeds the EKF directly as a control input. The magnetometer heading enters as a second scalar measurement update.
+
+This is the textbook EKF you'd find in a robotics course. It works. It also taught me the single most important lesson of the whole project:
+
+> **State observability isn't automatic. You can add a state to your filter and have it sit at its initial value forever because no measurement update touches it.**
+
+The `b_gz` state has a `+dt` entry in column 4 of the predict-step Jacobian (it gets subtracted from gyro). But for the *Kalman gain* to update `b_gz`, there needs to be a measurement whose Jacobian has a non-zero entry in column 4. The encoder velocity update is `H = [0 0 0 1 0]` — no bias coupling. The magnetometer heading update is `H = [0 0 1 0 0]` — also no direct coupling, but the `P[θ, b_gz]` cross term grows during predict, and through that cross term the bias *eventually* converges.
+
+**What this teaches:**
+- Hand-derive every Jacobian and look at where the zeros are. The zeros tell you what's *not* observable.
+- The textbook EKF is fragile: one wheel slip can spike the encoder velocity to several m/s and pull the state off truth for a full second. The next sketch fixes this.
+- Putting the gyro directly into the EKF means the EKF has to absorb gyro noise *and* track bias *and* track heading, all at once. Decoupling these turned out to be the architectural unlock.
+
+### Step 4 — This post: Madgwick before the EKF, Ackermann, robustness features
+
+**Repo:** [`embedded-ekf-cortex-m0`](https://github.com/FouadRobotics/embedded-ekf-cortex-m0)
+
+The final architecture, which is what the rest of this article describes in detail.
+
+Three structural changes from step 3:
+
+1. **Madgwick moves upstream of the EKF.** Instead of feeding the EKF raw gyro, I feed Madgwick the gyro + accel + mag, and feed the EKF a single absolute yaw measurement from Madgwick's quaternion. The EKF never sees the gyro at all. This means the EKF doesn't need a `b_gz` state — Madgwick absorbs the bias internally through its gradient-descent feedback. State drops from `[px, py, θ, v, b_gz]` to `[px, py, θ, v, a]`.
+2. **Ackermann kinematics.** Yaw rate in the predict step is `v · tan(δ) / L`, where `δ` is the commanded steering and `L` is the wheelbase. The motor controller writes `δ` to a global; the EKF reads it as a control input.
+3. **Five features from `robot_localization`** layered on top: dynamic process-noise scaling, Mahalanobis innovation gating, differential heading mode, per-sensor timeout flags, and acceleration as a measurement (not a control input). Each is small (a few lines each) but together they're what makes the filter actually robust to slip and sensor failures.
+
+**What this teaches:**
+- The architecture matters more than the math. Putting Madgwick *before* the EKF was a bigger accuracy improvement than any amount of `Q` and `R` tuning.
+- Most of what makes `robot_localization` good in the field is not the EKF math — it's the 30 lines of gating, scaling, and staleness logic wrapped around the core update step.
+
+---
+
+The four repos are independent — each one builds and runs in isolation. But they share files: the same Madgwick code, the same IMU driver, the same encoder pipeline. If you fork them, you can move features between them and watch what changes.
+
+---
+
 ## System architecture
 
 The filter doesn't see the IMU directly. Three blocks sit in front of it:
